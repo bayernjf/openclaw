@@ -1,26 +1,29 @@
 import { mergeModelCost } from "./model-cost.js";
-import type { ModelDefinitionConfig, ModelProviderConfig } from "./types.models.js";
+import type { ModelDefinitionConfig } from "./types.models.js";
 
-export function getProviderModelId(model: ModelDefinitionConfig): string | undefined {
+type AuthoredModelRow = Pick<ModelDefinitionConfig, "id"> & Partial<ModelDefinitionConfig>;
+
+export function getProviderModelId(model: Pick<ModelDefinitionConfig, "id">): string | undefined {
   return typeof model.id === "string" && model.id.trim() ? model.id : undefined;
 }
 
-export function mergeNormalizedProviderModel(
-  existing: ModelDefinitionConfig,
-  incoming: ModelDefinitionConfig,
-): ModelDefinitionConfig {
+export function mergeNormalizedProviderModel<T extends AuthoredModelRow>(
+  existing: T,
+  incoming: T,
+): T {
   const cost = mergeModelCost(incoming.cost, existing.cost);
   return { ...incoming, ...existing, ...(cost ? { cost } : {}) };
 }
 
 /** Selects authored model rows before defaults erase field omissions. */
-export function materializeConfiguredProviderModelRows<
-  T extends Pick<ModelProviderConfig, "models">,
->(provider: T, normalizeModelId: (id: string) => string): T {
+export function materializeConfiguredProviderModelRows<T extends { models: AuthoredModelRow[] }>(
+  provider: T,
+  normalizeModelId: (id: string) => string,
+): T {
   if (!Array.isArray(provider.models) || provider.models.length === 0) {
     return provider;
   }
-  const exactRows = new Map<string, ModelDefinitionConfig>();
+  const exactRows = new Map<string, AuthoredModelRow>();
   for (const model of provider.models) {
     const id = getProviderModelId(model)?.trim();
     if (id) {
@@ -29,7 +32,7 @@ export function materializeConfiguredProviderModelRows<
     }
   }
   const normalizedIds = new Map<string, string>();
-  const selectedRows = new Map<string, ModelDefinitionConfig>();
+  const selectedRows = new Map<string, AuthoredModelRow>();
   for (const [id, model] of exactRows) {
     const normalized = normalizeModelId(id) || id;
     normalizedIds.set(id, normalized);

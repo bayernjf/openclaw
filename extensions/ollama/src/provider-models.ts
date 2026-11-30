@@ -437,7 +437,7 @@ export function buildOllamaModelDefinition(
 ): ModelDefinitionConfig {
   const cloudModel = resolveOllamaCloudDefaultModel(modelId);
   const remote = opts?.remote || isOllamaCloudModel(modelId);
-  const inputCapabilities: readonly string[] | undefined =
+  const effectiveCapabilities: readonly string[] | undefined =
     capabilities ?? (remote ? cloudModel?.capabilities : undefined);
   const resolvedContext =
     contextWindow ?? cloudModel?.contextWindow ?? OLLAMA_DEFAULT_CONTEXT_WINDOW;
@@ -449,10 +449,8 @@ export function buildOllamaModelDefinition(
           Boolean(readOllamaThinkingMapValue(value)),
         )
       : supportsOllamaCloudFullThinkingEffort(modelId) ||
-        (capabilities === undefined
-          ? isReasoningModelHeuristic(modelId)
-          : capabilities.includes("thinking")),
-    input: inputCapabilities?.includes("vision") ? ["text", "image"] : ["text"],
+        (effectiveCapabilities?.includes("thinking") ?? isReasoningModelHeuristic(modelId)),
+    input: effectiveCapabilities?.includes("vision") ? ["text", "image"] : ["text"],
     cost: OLLAMA_DEFAULT_COST,
     contextWindow: resolvedContext,
     maxTokens:
@@ -463,7 +461,8 @@ export function buildOllamaModelDefinition(
     ...(opts?.parameterCount !== undefined ? { parameterCount: opts.parameterCount } : {}),
     ...(opts?.thinkingLevelMap ? { thinkingLevelMap: opts.thinkingLevelMap } : {}),
     compat: {
-      supportsTools: capabilities?.includes("tools") ?? opts?.showInspectionFailed !== true,
+      supportsTools:
+        effectiveCapabilities?.includes("tools") ?? opts?.showInspectionFailed !== true,
       supportsUsageInStreaming: true,
       supportsJsonSchemaResponseFormat: !isOllamaCloudModel(modelId),
     },

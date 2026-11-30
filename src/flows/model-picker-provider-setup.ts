@@ -57,17 +57,14 @@ export async function applyProviderModelSelection(params: {
   if (!pluginResolution) {
     const model = normalizeAgentModelRefForConfig(params.selection);
     const { runProviderModelSelectedHook } = await loadResolvedModelPickerRuntime();
-    const { prepareProviderAuthConfig } =
-      await import("../plugins/provider-auth-choice-helpers.js");
-    const config = prepareProviderAuthConfig(params.cfg);
-    await runProviderModelSelectedHook({
-      config,
+    const config = await runProviderModelSelectedHook({
+      config: params.cfg,
       model,
       prompter: params.prompter,
       agentDir: params.agentDir,
       workspaceDir: params.workspaceDir,
     });
-    return { model, ...(config !== params.cfg ? { config } : {}) };
+    return { model, ...(config ? { config } : {}) };
   }
   if (!params.agentDir || !params.runtime) {
     await params.prompter.note(
@@ -133,13 +130,14 @@ export async function applyProviderModelSelection(params: {
     workspaceDir: params.workspaceDir,
   });
   if (applied.defaultModel) {
-    await runProviderModelSelectedHook({
+    const config = await runProviderModelSelectedHook({
       config: applied.config,
       model: applied.defaultModel,
       prompter: params.prompter,
       agentDir: params.agentDir,
       workspaceDir: params.workspaceDir,
     });
+    return { model: applied.defaultModel, config: config ?? applied.config };
   }
   return { model: applied.defaultModel, config: applied.config };
 }

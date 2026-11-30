@@ -506,7 +506,7 @@ export async function prepareAuthChoiceLoadedPluginProvider<T>(
             );
           }
           nextConfig = installed.cfg;
-          await runProviderModelSelectedHook({
+          const selectedConfig = await runProviderModelSelectedHook({
             config: nextConfig,
             model: selectedModel,
             preparedProvider: resolved.provider,
@@ -515,6 +515,7 @@ export async function prepareAuthChoiceLoadedPluginProvider<T>(
             agentDir: params.agentDir,
             workspaceDir,
           });
+          nextConfig = selectedConfig ?? nextConfig;
           if (installed.codexInstalled) {
             // Offer Codex CLI state migration whenever the harness is in place for
             // the selected model, regardless of whether this run was a fresh install

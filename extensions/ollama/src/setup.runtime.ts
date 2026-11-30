@@ -15,6 +15,7 @@ import {
   OLLAMA_CLOUD_DEFAULT_MODELS,
   OLLAMA_DEFAULT_BASE_URL,
   OLLAMA_DEFAULT_MODEL,
+  resolveOllamaCloudDefaultModel,
   resolveOllamaSetupDefaultBaseUrl,
 } from "./defaults.js";
 import { OLLAMA_DEFAULT_API_KEY } from "./discovery-shared.js";
@@ -143,10 +144,14 @@ function configuredOllamaProvider(config: OpenClawConfig) {
 
 type SetupModel = Pick<ModelDefinitionConfig, "id" | "name"> & Partial<ModelDefinitionConfig>;
 
-function acceptsOllamaDiscovery(row: SetupModel, baseUrl: string): boolean {
+function acceptsOllamaDiscovery(
+  row: SetupModel | undefined,
+  baseUrl: string,
+  providerApi: SetupModel["api"] = "ollama",
+): boolean {
   return (
-    (!row.api || row.api === "ollama") &&
-    (!row.baseUrl || resolveOllamaApiBase(row.baseUrl) === resolveOllamaApiBase(baseUrl))
+    (row?.api ?? providerApi) === "ollama" &&
+    (!row?.baseUrl || resolveOllamaApiBase(row.baseUrl) === resolveOllamaApiBase(baseUrl))
   );
 }
 
@@ -154,45 +159,40 @@ function acceptsOllamaDiscovery(row: SetupModel, baseUrl: string): boolean {
 function fillOllamaSetupModel(
   row: SetupModel,
   baseUrl: string,
-  discovered?: OllamaModelWithContext,
+  discovered: OllamaModelWithContext | undefined,
+  providerMaxTokens?: number,
 ): SetupModel {
-  const cloud = isOllamaCloudModel(row.id);
-  if ((!discovered && !cloud) || !acceptsOllamaDiscovery(row, baseUrl)) {
+  const id = discovered?.name ?? row.id;
+  const remote = isOllamaRemoteModel(discovered ?? { name: id });
+  const cloud = remote ? resolveOllamaCloudDefaultModel(id) : undefined;
+  if (!discovered && !cloud) {
     return row;
   }
-  const {
-    contextWindow,
-    contextTokens,
-    maxTokens,
-    cost,
-    compat,
-    input,
-    reasoning,
-    thinkingLevelMap,
-  } = capLocalOllamaModelContext(
-    buildOllamaModelDefinition(
-      discovered?.name ?? row.id,
-      row.contextWindow ?? discovered?.contextWindow,
-      discovered?.capabilities,
-      discovered ? { ...discovered, remote: isOllamaRemoteModel(discovered) } : undefined,
-    ),
-    baseUrl,
-  );
-  const knownCapabilities = discovered?.capabilities !== undefined || cloud;
+  const contextWindow = row.contextWindow ?? discovered?.contextWindow ?? cloud?.contextWindow;
+  const { contextTokens, maxTokens, cost, compat, input, reasoning, thinkingLevelMap } =
+    capLocalOllamaModelContext(
+      buildOllamaModelDefinition(id, contextWindow, discovered?.capabilities, {
+        ...discovered,
+        remote,
+      }),
+      baseUrl,
+    );
+  const knownCapabilities = discovered?.capabilities !== undefined || cloud !== undefined;
   return {
-    cost,
-    ...(discovered?.contextWindow !== undefined || cloud
+    ...(contextWindow !== undefined
       ? {
           contextWindow,
           ...(contextTokens !== undefined ? { contextTokens } : {}),
-          // Without an advertised output limit, the config owner sizes it to an authored cap.
-          ...(row.contextTokens === undefined || cloud ? { maxTokens } : {}),
+          ...(providerMaxTokens === undefined && (row.contextTokens === undefined || cloud)
+            ? { maxTokens }
+            : {}),
         }
       : {}),
     ...(knownCapabilities ? { input } : {}),
     ...(knownCapabilities || thinkingLevelMap ? { reasoning } : {}),
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     ...row,
+    cost: { ...cost, ...row.cost },
     ...(compat && (knownCapabilities || discovered?.showInspectionFailed)
       ? { compat: { ...compat, ...row.compat } }
       : {}),
@@ -374,8 +374,12 @@ export async function promptAndConfigureOllama(params: {
       if (discovered && isOllamaEmbeddingOnlyModel(discovered)) {
         return [];
       }
-      const authored = byId.get(id) ?? byAlias.get(getOllamaLatestDedupeKey(id));
-      return [fillOllamaSetupModel(authored ?? { id, name: id }, baseUrl, discovered)];
+      const row = byId.get(id) ?? byAlias.get(getOllamaLatestDedupeKey(id)) ?? { id, name: id };
+      return [
+        acceptsOllamaDiscovery(row, baseUrl)
+          ? fillOllamaSetupModel(row, baseUrl, discovered, previous?.maxTokens)
+          : row,
+      ];
     },
   );
   const config = {
@@ -621,14 +625,17 @@ export async function ensureOllamaModelPulled(
   if (isOllamaCloudModel(modelName)) {
     return;
   }
-  const { models } = await fetchOllamaModels(baseUrl);
   const modelKey = getOllamaLatestDedupeKey(modelName);
-  const installed = models.find((entry) => getOllamaLatestDedupeKey(entry.name) === modelKey);
   const rows = provider?.models ?? [];
   const row =
     rows.find((entry) => entry.id === modelName) ??
     rows.find((entry) => getOllamaLatestDedupeKey(entry.id) === modelKey);
-  if (installed && (!row || !acceptsOllamaDiscovery(row, baseUrl))) {
+  if (!acceptsOllamaDiscovery(row, baseUrl, provider?.api)) {
+    return;
+  }
+  const { models } = await fetchOllamaModels(baseUrl);
+  const installed = models.find((entry) => getOllamaLatestDedupeKey(entry.name) === modelKey);
+  if (installed && !row) {
     return;
   }
   if (!installed && !(await pullOllamaModel(baseUrl, modelName, params.prompter))) {
@@ -643,6 +650,6 @@ export async function ensureOllamaModelPulled(
     );
   }
   if (row) {
-    Object.assign(row, fillOllamaSetupModel(row, baseUrl, model));
+    Object.assign(row, fillOllamaSetupModel(row, baseUrl, model, provider?.maxTokens));
   }
 }

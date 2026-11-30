@@ -1,6 +1,8 @@
 // Covers provider setup wizard prompts supplied by plugins.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createWizardPrompter } from "../../test/helpers/wizard-prompter.js";
+import { createTestModelDefinition } from "../commands/test-runtime-config-helpers.js";
+import { applyProviderModelSelection } from "../flows/model-picker-provider-setup.js";
 import {
   buildProviderPluginMethodChoice,
   resolveProviderModelPickerEntries,
@@ -161,6 +163,51 @@ describe("provider wizard boundaries", () => {
       mode: "setup",
     });
   });
+
+  it.each([true, false])(
+    "keeps a direct pick scoped to its provider (hook=%s)",
+    async (withHook) => {
+      const first = createTestModelDefinition("local", { name: "First" });
+      const second = { ...first, name: "Second" };
+      const unrelated = { baseUrl: "https://other.example", models: [first, second] };
+      const picked = { baseUrl: "https://picked.example", models: [first, second] };
+      resolvePluginProvidersCore.mockReturnValue([
+        makeProvider(
+          "picked",
+          withHook
+            ? {
+                onModelSelected: async ({ config }) => {
+                  const rows = config.models?.providers?.picked?.models;
+                  expect(rows).toEqual([first]);
+                  rows![0]!.name = "Selected";
+                },
+              }
+            : {},
+        ),
+      ]);
+      const selection = "picked/local";
+      const result = await applyProviderModelSelection({
+        selection,
+        cfg: { models: { providers: { Picked: picked, Other: unrelated } } },
+        prompter: createWizardPrompter(),
+      });
+      expect(result).toEqual(
+        withHook
+          ? {
+              model: selection,
+              config: {
+                models: {
+                  providers: {
+                    picked: { ...picked, models: [{ ...first, name: "Selected" }] },
+                    Other: unrelated,
+                  },
+                },
+              },
+            }
+          : { model: selection },
+      );
+    },
+  );
 
   it.each([true, false])(
     "calls the selected model owner (prepared matches=%s)",

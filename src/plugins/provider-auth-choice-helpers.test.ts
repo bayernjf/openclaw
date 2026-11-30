@@ -218,6 +218,39 @@ describe("applyProviderAuthConfigPatchWithNormalization", () => {
     ]);
   });
 
+  it("selects duplicate rows in an incoming auth patch before applying it to a configured provider", () => {
+    const fixture = { baseUrl: "https://fixture.example", models: [] };
+    const next = applySdkAuthPatch(
+      providerPatch({ fixture }),
+      providerPatch({
+        fixture: {
+          models: [
+            { id: "local", name: "First", reasoning: false },
+            { id: "local", name: "Second", reasoning: true, input: ["text", "image"] },
+          ],
+        },
+      }),
+    );
+    expect(next.models?.providers?.fixture?.models).toEqual([
+      { id: "local", name: "First", reasoning: false, input: ["text", "image"] },
+    ]);
+  });
+
+  it("compares an alias edit to its effective original row, not its last duplicate", () => {
+    const first = model({ id: "local", name: "First" });
+    const second = { ...first, name: "Second" };
+    const alias = { baseUrl: "https://fixture.example", models: [first, second] };
+    const fixture = { ...alias, models: [{ ...first, name: "Canonical" }] };
+    const next = applySdkAuthPatch(
+      providerPatch({ Fixture: alias, fixture }),
+      providerPatch({
+        Fixture: { models: [second] },
+        fixture,
+      }),
+    );
+    expect(next.models?.providers?.fixture?.models).toEqual([second]);
+  });
+
   it.each(["litellm", "LiteLLM"] as const)(
     "preserves fresh %s fields and canonical unchanged fields from a whole-config auth result",
     (updatedKey) => {

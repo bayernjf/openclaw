@@ -213,7 +213,7 @@ export async function runProviderModelSelectedHookCore(params: {
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
   preparedProvider?: ProviderPlugin;
-}): Promise<void> {
+}): Promise<OpenClawConfig | undefined> {
   const rawModel = params.model.trim();
   if (!rawModel) {
     return;
@@ -252,11 +252,14 @@ export async function runProviderModelSelectedHookCore(params: {
     return;
   }
 
+  const { normalizeProviderAuthRows } = await import("./provider-auth-choice-helpers.js");
+  const config = normalizeProviderAuthRows(params.config, { onlyProvider: selectedProviderId });
   await provider.onModelSelected({
-    config: params.config,
+    config,
     model: params.model,
     prompter: params.prompter,
     agentDir: params.agentDir,
     workspaceDir: params.workspaceDir,
   });
+  return config === params.config ? undefined : config;
 }

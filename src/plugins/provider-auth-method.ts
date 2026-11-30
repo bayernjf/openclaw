@@ -1,6 +1,6 @@
 import { openUrl } from "../infra/browser-open.js";
 import { isRemoteEnvironment } from "../infra/remote-env.js";
-import { prepareProviderAuthConfig } from "./provider-auth-choice-helpers.js";
+import { normalizeProviderAuthRows } from "./provider-auth-choice-helpers.js";
 import type {
   ProviderAuthContext,
   ProviderAuthMethod,
@@ -32,7 +32,7 @@ export async function runProviderPluginAuthMethodUnpersisted(
   };
   assertCurrent();
   const result = await params.method.run({
-    config: prepareProviderAuthConfig(params.config),
+    config: normalizeProviderAuthRows(params.config),
     existingProfiles: params.existingProfiles,
     credentialOnly: params.credentialOnly,
     assertCurrent,

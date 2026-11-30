@@ -217,13 +217,20 @@ describe("ollama setup", () => {
         id,
         name: "My Gemma",
         input: ["text"] as ["text"],
-        ...(flow === "picker" ? { compat: { supportsUsageInStreaming: false } } : {}),
+        cost: {
+          input: 2,
+          output: 0,
+          tieredPricing: [{ range: [0], input: 4, output: 0, cacheRead: 1, cacheWrite: 0 }],
+        },
+        compat: { supportsUsageInStreaming: false },
       };
       const cfg = applyProviderAuthConfigPatch(
         {},
         {
           models: {
-            providers: { ollama: { baseUrl: "http://127.0.0.1:11434", models: [authored] } },
+            providers: {
+              ollama: { baseUrl: "http://127.0.0.1:11434", maxTokens: 937, models: [authored] },
+            },
           },
         },
       );
@@ -234,7 +241,12 @@ describe("ollama setup", () => {
           showResponse: () =>
             jsonResponse({
               model_info: { "gemma.context_length": 32768, "general.parameter_count": 4000000000 },
-              capabilities: ["completion", "vision", "thinking", "tools"],
+              capabilities: [
+                "completion",
+                "vision",
+                "thinking",
+                ...(flow === "picker" ? [] : ["tools"]),
+              ],
               thinking: { values: [false, true] },
             }),
         }),
@@ -257,13 +269,48 @@ describe("ollama setup", () => {
           reasoning: true,
           contextWindow: 32768,
           contextTokens: 32768,
-          compat: { supportsTools: true, supportsUsageInStreaming: flow !== "picker" },
+          cost: { ...authored.cost, cacheRead: 0, cacheWrite: 0 },
+          compat: { supportsTools: flow !== "picker", supportsUsageInStreaming: false },
           thinkingLevelMap: { off: "false", low: "true" },
         },
       ]);
       expect(rows?.[0]).not.toHaveProperty("parameterCount");
+      expect(rows?.[0]).not.toHaveProperty("maxTokens");
     },
   );
+
+  it("caps local context from the authored window when the daemon omits it", async () => {
+    const id = "gemma4";
+    const row = { id, name: id, contextWindow: 65536 };
+    const cfg = applyProviderAuthConfigPatch(
+      {},
+      { models: { providers: { ollama: { baseUrl: "http://127.0.0.1:11434", models: [row] } } } },
+    );
+    vi.stubGlobal("fetch", createOllamaFetchMock({ tags: [id] }));
+    const { config } = await promptAndConfigureOllama({ cfg, prompter: createLocalPrompter() });
+    expect(config.models.providers.ollama.models).toMatchObject([{ ...row, contextTokens: 32768 }]);
+  });
+
+  it("fills missing cloud metadata from a catalog entry, not a tag suffix", async () => {
+    const unknown = "custom:cloud";
+    const { result } = await configureInteractive(
+      { tags: [unknown], capabilities: {} },
+      { select: vi.fn().mockResolvedValueOnce("cloud-local"), confirm: async () => false },
+    );
+    const rows = result.config.models.providers.ollama.models;
+    const uncurated = rows.find((row) => row.id === unknown);
+    expect(uncurated).toBeDefined();
+    for (const field of ["reasoning", "input", "contextWindow", "maxTokens", "compat"]) {
+      expect(uncurated).not.toHaveProperty(field);
+    }
+    expect(rows.find((row) => row.id === "minimax-m3:cloud")).toMatchObject({
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 524288,
+      maxTokens: 131072,
+      compat: { supportsTools: true },
+    });
+  });
 
   it.each([false, true])(
     "preserves a pinned image row after a picker download (rerun setup: %s)",
@@ -565,6 +612,34 @@ describe("ollama setup", () => {
   });
 
   describe("ensureOllamaModelPulled", () => {
+    it.each([
+      { provider: { api: "openai-completions" }, rows: [] },
+      { provider: { api: "openai-completions" }, rows: [{ id: "gemma4:latest" }] },
+      { provider: {}, rows: [{ id: "gemma4:latest", api: "openai-completions" }] },
+      { provider: {}, rows: [{ id: "gemma4:latest", baseUrl: "http://127.0.0.1:11435" }] },
+    ])(
+      "does not contact the picker daemon for a different route: %j",
+      async ({ provider, rows }) => {
+        const cfg = applyProviderAuthConfigPatch(
+          {},
+          {
+            models: {
+              providers: {
+                ollama: { baseUrl: "http://127.0.0.1:11434", ...provider, models: rows },
+              },
+            },
+          },
+        );
+        const fetchMock = createOllamaFetchMock({ tags: [] });
+        vi.stubGlobal("fetch", fetchMock);
+        const prompter = createLocalPrompter({
+          progress: () => ({ update: vi.fn(), stop: vi.fn() }),
+        });
+        await ensureOllamaModelPulled({ config: cfg, model: "ollama/gemma4", prompter });
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
     describe("pull timers", () => {
       beforeEach(() => {
         vi.useFakeTimers();
