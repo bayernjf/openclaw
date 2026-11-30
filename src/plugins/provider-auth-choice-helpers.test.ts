@@ -181,6 +181,43 @@ describe("applyProviderAuthConfigPatchWithNormalization", () => {
     expect(config.models?.providers?.unrelated).toEqual({ apiKey: "synthetic-unrelated-key" });
   });
 
+  it("preserves the effective authored model when provider setup folds duplicate rows", () => {
+    const baseUrl = "http://127.0.0.1:11434";
+    // Keep the two literal names distinct. A later duplicate can supply missing
+    // fields, but cannot replace an earlier pin, even when it is false or zero.
+    const id = "gemma4";
+    const latest = "gemma4:latest";
+    const configWith = (models: unknown[]) =>
+      applyAuthPatch({}, providerPatch({ ollama: { baseUrl, models } }));
+    const source = configWith([
+      { id, name: "My Gemma", reasoning: false, contextWindow: 4096, cost: { input: 0 } },
+      { id: latest, name: "Latest", input: ["text"] },
+    ]);
+    const later = configWith([
+      { id, name: "Duplicate", input: ["text", "image"], cost: { input: 1, output: 2 } },
+      { id: latest, name: "Duplicate latest", reasoning: true },
+    ]);
+    source.models!.providers!.ollama!.models.push(...later.models!.providers!.ollama!.models);
+    const applied = applySdkAuthPatch(
+      source,
+      providerPatch({
+        ollama: { baseUrl, models: [{ id: "another", name: "New model" }] },
+      }),
+    );
+    expect(applied.models?.providers?.ollama?.models).toEqual([
+      {
+        id,
+        name: "My Gemma",
+        reasoning: false,
+        contextWindow: 4096,
+        cost: { input: 0, output: 2 },
+        input: ["text", "image"],
+      },
+      { id: latest, name: "Latest", input: ["text"], reasoning: true },
+      { id: "another", name: "New model" },
+    ]);
+  });
+
   it.each(["litellm", "LiteLLM"] as const)(
     "preserves fresh %s fields and canonical unchanged fields from a whole-config auth result",
     (updatedKey) => {
@@ -266,8 +303,10 @@ describe("applyProviderAuthConfigPatchWithNormalization", () => {
           models: [model()],
         },
       } satisfies Record<string, ModelProviderConfig>);
-      const next = applyAuthPatch({}, patch);
+      const updated = model({ name: "Edited model" });
+      const next = applyAuthPatch(patch, providerPatch({ [provider]: { models: [updated] } }));
       expect(next.models?.providers?.[provider]?.models?.[0]?.id).toBe(currentGemini);
+      expect(next.models?.providers?.[provider]?.models?.[0]?.name).toBe("Edited model");
       expect(next.models?.providers?.[provider]?.api).toBe("openai-completions");
     },
   );

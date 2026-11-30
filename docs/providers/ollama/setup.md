@@ -59,7 +59,7 @@ sidebarTitle: "Setup"
         check without requiring it to be loaded already.
       </Step>
       <Step title="Select a model">
-        `Cloud + Local` and `Local only` prompt for an Ollama base URL and inspect installed models; an `ollama.com` URL is rejected there because hosted access belongs to **Ollama Cloud**. If no tools-capable model is found, setup can ask permission to pull a recommended model. Setup uses the capabilities reported by Ollama for installed or newly downloaded models. An explicit `input` list on a retained model overrides discovery, even when switching Ollama hosts. Omit `input` to inherit discovered image support without losing your model name or token limits. An installed `:latest` tag such as `gemma4:latest` is shown once instead of duplicating `gemma4`. `Cloud + Local` also checks whether the host is signed in for cloud access.
+        `Cloud + Local` and `Local only` prompt for an Ollama base URL and inspect installed models; an `ollama.com` URL is rejected there because hosted access belongs to **Ollama Cloud**. If no tools-capable model is found, setup can ask permission to pull a recommended model. Setup uses the capabilities reported by Ollama for installed or newly downloaded models. Setup fills in missing fields such as image support, reasoning, and the context window. Values you set on a retained model still win, even when switching Ollama hosts: for example, specifying text-only input does not prevent setup from discovering the model’s context window. An installed `:latest` tag such as `gemma4:latest` is shown once instead of duplicating `gemma4`. `Cloud + Local` also checks whether the host is signed in for cloud access.
       </Step>
       <Step title="Verify">
         ```bash

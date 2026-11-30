@@ -25,7 +25,6 @@ import { createPluginCache, withPluginCache } from "./plugin-cache.js";
 import { withPluginLifecycleLeaseAsync } from "./plugin-lifecycle-lease.js";
 import {
   applyProviderAuthConfigPatchWithNormalization,
-  normalizeProviderAuthRows,
   restoreAgentsDefaultsModel,
 } from "./provider-auth-choice-helpers.js";
 import { resolveManifestProviderAuthChoice } from "./provider-auth-choices.js";
@@ -183,7 +182,7 @@ async function prepareProviderPluginAuthMethod(
     .filter(([, credential]) => credential.provider === params.providerId)
     .map(([profileId, credential]) => ({ profileId, credential }));
   const result = await runProviderPluginAuthMethodUnpersisted({
-    config: normalizeProviderAuthRows(params.config),
+    config: params.config,
     existingProfiles,
     env: params.env,
     runtime: params.runtime,

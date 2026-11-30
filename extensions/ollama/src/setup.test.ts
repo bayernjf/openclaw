@@ -175,7 +175,8 @@ describe("ollama setup", () => {
     const { result, prompter, fetchMock } = await configureInteractive(
       {
         tags: ["llama3:8b"],
-        capabilities: { "llama3:8b": ["generate"], gemma4: ["completion", "vision"] },
+        show: { gemma4: 131072 },
+        capabilities: { "llama3:8b": ["generate"], gemma4: ["completion", "vision", "thinking"] },
       },
       {
         confirm: vi.fn().mockResolvedValueOnce(false),
@@ -189,7 +190,7 @@ describe("ollama setup", () => {
     );
     const draft = applyProviderAuthConfigPatch({}, result.config);
     const row = draft.models?.providers?.ollama?.models.find((model) => model.id === "gemma4");
-    expect(row).not.toHaveProperty("input");
+    expect(row).toEqual({ id: "gemma4", name: "gemma4" });
     if (!row) {
       throw new Error("missing picker model");
     }
@@ -199,8 +200,70 @@ describe("ollama setup", () => {
       model: "ollama/gemma4",
       prompter,
     });
-    expect(row).toMatchObject({ input: ["text", "image"], contextTokens: 8192 });
+    expect(row).toMatchObject({
+      input: ["text", "image"],
+      reasoning: true,
+      contextWindow: 131072,
+      contextTokens: 8192,
+      compat: { supportsTools: false },
+    });
   });
+
+  it.each(["provider setup", "picker"])(
+    "fills omitted metadata without replacing authored fields during %s",
+    async (flow) => {
+      const id = "gemma4:latest";
+      const authored = {
+        id,
+        name: "My Gemma",
+        input: ["text"] as ["text"],
+        ...(flow === "picker" ? { compat: { supportsUsageInStreaming: false } } : {}),
+      };
+      const cfg = applyProviderAuthConfigPatch(
+        {},
+        {
+          models: {
+            providers: { ollama: { baseUrl: "http://127.0.0.1:11434", models: [authored] } },
+          },
+        },
+      );
+      vi.stubGlobal(
+        "fetch",
+        createOllamaFetchMock({
+          tags: [id],
+          showResponse: () =>
+            jsonResponse({
+              model_info: { "gemma.context_length": 32768, "general.parameter_count": 4000000000 },
+              capabilities: ["completion", "vision", "thinking", "tools"],
+              thinking: { values: [false, true] },
+            }),
+        }),
+      );
+      const prompter = createLocalPrompter();
+      const draft =
+        flow === "provider setup"
+          ? applyProviderAuthConfigPatch(
+              cfg,
+              (await promptAndConfigureOllama({ cfg, prompter })).config,
+            )
+          : cfg;
+      if (flow === "picker") {
+        await ensureOllamaModelPulled({ config: draft, model: "ollama/gemma4", prompter });
+      }
+      const rows = draft.models?.providers?.ollama?.models;
+      expect(rows).toMatchObject([
+        {
+          ...authored,
+          reasoning: true,
+          contextWindow: 32768,
+          contextTokens: 32768,
+          compat: { supportsTools: true, supportsUsageInStreaming: flow !== "picker" },
+          thinkingLevelMap: { off: "false", low: "true" },
+        },
+      ]);
+      expect(rows?.[0]).not.toHaveProperty("parameterCount");
+    },
+  );
 
   it.each([false, true])(
     "preserves a pinned image row after a picker download (rerun setup: %s)",
@@ -350,6 +413,32 @@ describe("ollama setup", () => {
     },
   );
 
+  it("does not fill an override from a different Ollama endpoint", async () => {
+    const id = "gemma4:latest";
+    const row = { id, name: "Other host", baseUrl: "http://127.0.0.1:11435" };
+    const cfg = applyProviderAuthConfigPatch(
+      {},
+      {
+        models: { providers: { ollama: { baseUrl: "http://127.0.0.1:11434", models: [row] } } },
+      },
+    );
+    vi.stubGlobal(
+      "fetch",
+      createOllamaFetchMock({
+        tags: [id],
+        show: { [id]: 32768 },
+        capabilities: { [id]: ["completion", "tools", "thinking", "vision"] },
+      }),
+    );
+    const prompter = createLocalPrompter();
+    const draft = applyProviderAuthConfigPatch(
+      cfg,
+      (await promptAndConfigureOllama({ cfg, prompter })).config,
+    );
+    await ensureOllamaModelPulled({ config: draft, model: `ollama/${id}`, prompter });
+    expect(draft.models?.providers?.ollama?.models).toEqual([row]);
+  });
+
   it("recommends the configured spelling of a discovered latest tag", async () => {
     const cfg = {
       models: {
@@ -373,7 +462,7 @@ describe("ollama setup", () => {
     expect(result.defaultModel).toBe("ollama/gemma4");
     expect(
       applyProviderAuthConfigPatch(cfg, result.config).models?.providers?.ollama?.models,
-    ).toEqual(cfg.models.providers.ollama.models);
+    ).toEqual([{ ...cfg.models.providers.ollama.models[0], contextTokens: 32768 }]);
   });
 
   it("skips a broken model and continues setup when one inspection fails", async () => {

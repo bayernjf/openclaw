@@ -8,15 +8,15 @@ import {
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
 import { listAgentEntries, toAgentEntriesRecord } from "../agents/agent-scope-config.js";
-import { normalizeConfiguredProviderCatalogModelId } from "../agents/model-selection-normalize.js";
+import { createConfiguredProviderCatalogModelIdNormalizer } from "../agents/model-selection-normalize.js";
 import {
   normalizeAgentModelMapForConfig,
   normalizeAgentModelRefForConfig,
   normalizeAgentModelSelectionForConfig,
 } from "../config/model-input.js";
+import { materializeConfiguredProviderModelRows } from "../config/model-provider-rows.js";
 import { normalizeProviderConfigForConfigDefaults } from "../config/provider-policy.js";
 import type { AgentModelConfig } from "../config/types.agents-shared.js";
-import type { ModelProviderConfig } from "../config/types.models.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { isBlockedObjectKey } from "../infra/prototype-keys.js";
 import { mapArrayIfChanged } from "../shared/map-array-if-changed.js";
@@ -185,7 +185,10 @@ function mergeConfigPatch<T>(
 }
 
 /** Fold auth provider rows without defaults; raw source distinguishes edits from copied config. */
-export function normalizeProviderAuthRows<T>(value: T, sourceConfig?: unknown): T {
+export function normalizeProviderAuthRows<T>(
+  value: T,
+  source?: { original: OpenClawConfig; selected: OpenClawConfig },
+): T {
   if (
     !isPlainRecord(value) ||
     !isPlainRecord(value.models) ||
@@ -193,23 +196,14 @@ export function normalizeProviderAuthRows<T>(value: T, sourceConfig?: unknown): 
   ) {
     return value;
   }
-  const sourceProviders =
-    isPlainRecord(sourceConfig) &&
-    isPlainRecord(sourceConfig.models) &&
-    isPlainRecord(sourceConfig.models.providers)
-      ? sourceConfig.models.providers
-      : undefined;
+  const sourceProviders = source?.original.models?.providers;
   const rows = Object.entries(value.models.providers)
     .map(([key, row]) => ({ key, row, provider: normalizeProviderId(key) }))
     .toSorted(
       (left, right) => Number(left.key === left.provider) - Number(right.key === right.provider),
     );
   const providers = new Map<string, unknown>(
-    sourceProviders
-      ? Object.entries(
-          normalizeProviderAuthRows({ models: { providers: sourceProviders } }).models.providers,
-        )
-      : [],
+    Object.entries(source?.selected.models?.providers ?? {}),
   );
   let changed = Boolean(sourceProviders);
   for (const { key, row, provider } of rows) {
@@ -267,25 +261,8 @@ function normalizeAgentModelPolicyForWrite(value: unknown): unknown {
   };
 }
 
-function normalizeProviderCatalogModelIdsForWrite(
-  provider: string,
-  providerConfig: ModelProviderConfig,
-): ModelProviderConfig {
-  const models = providerConfig.models;
-  if (!Array.isArray(models) || models.length === 0) {
-    return providerConfig;
-  }
-
-  const nextModels = mapArrayIfChanged(models, (model) => {
-    const trimmed = model.id.trim();
-    const nextId = trimmed ? normalizeConfiguredProviderCatalogModelId(provider, trimmed) : trimmed;
-    return nextId === model.id ? model : Object.assign({}, model, { id: nextId });
-  });
-
-  return nextModels === models ? providerConfig : { ...providerConfig, models: nextModels };
-}
-
-function normalizeModelProviderConfigsForWrite(cfg: OpenClawConfig): OpenClawConfig {
+/** Select authored rows before provider aliases or setup patches can overwrite a duplicate. */
+function selectProviderAuthModels(cfg: OpenClawConfig, forWrite = false): OpenClawConfig {
   const providers = cfg.models?.providers;
   if (!providers) {
     return cfg;
@@ -293,11 +270,16 @@ function normalizeModelProviderConfigsForWrite(cfg: OpenClawConfig): OpenClawCon
 
   let mutated = false;
   const nextProviders = { ...providers };
+  const normalizeModelId = createConfiguredProviderCatalogModelIdNormalizer();
   for (const [provider, providerConfig] of Object.entries(providers)) {
-    const normalizedProviderConfig = normalizeProviderCatalogModelIdsForWrite(
-      provider,
-      normalizeProviderConfigForConfigDefaults({ provider, providerConfig }),
+    // Auth patches address literal IDs. Only canonicalize aliases after replay so
+    // an edit to a retained alias is not shadowed by a premature canonical copy.
+    const selected = materializeConfiguredProviderModelRows(providerConfig, (id) =>
+      forWrite ? normalizeModelId(provider, id) : id,
     );
+    const normalizedProviderConfig = forWrite
+      ? normalizeProviderConfigForConfigDefaults({ provider, providerConfig: selected })
+      : selected;
     if (normalizedProviderConfig === providerConfig) {
       continue;
     }
@@ -316,6 +298,10 @@ function normalizeModelProviderConfigsForWrite(cfg: OpenClawConfig): OpenClawCon
       providers: nextProviders,
     },
   };
+}
+
+export function prepareProviderAuthConfig(cfg: OpenClawConfig): OpenClawConfig {
+  return normalizeProviderAuthRows(selectProviderAuthModels(cfg));
 }
 
 const AGENT_MODEL_NORMALIZERS = {
@@ -344,7 +330,7 @@ function normalizeAgentModelFields<
 }
 
 function normalizeConfigModelRefsForWrite(cfg: OpenClawConfig): OpenClawConfig {
-  const providerNormalized = normalizeModelProviderConfigsForWrite(cfg);
+  const providerNormalized = selectProviderAuthModels(cfg, true);
   const defaults = providerNormalized.agents?.defaults;
   const agentsList = listAgentEntries(providerNormalized);
 
@@ -372,8 +358,9 @@ export function applyProviderAuthConfigPatchWithNormalization(
   patch: unknown,
   options?: { replaceDefaultModels?: boolean },
 ): OpenClawConfig {
+  const selected = prepareProviderAuthConfig(cfg);
   const merged = normalizeConfigModelRefsForWrite(
-    mergeConfigPatch(normalizeProviderAuthRows(cfg), normalizeProviderAuthRows(patch, cfg)),
+    mergeConfigPatch(selected, normalizeProviderAuthRows(patch, { original: cfg, selected })),
   );
   if (!options?.replaceDefaultModels || !isPlainRecord(patch)) {
     return merged;

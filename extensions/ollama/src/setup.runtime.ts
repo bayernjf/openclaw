@@ -5,6 +5,7 @@ import {
   type OpenClawConfig,
 } from "openclaw/plugin-sdk/provider-auth";
 import { readProviderJsonResponse } from "openclaw/plugin-sdk/provider-http";
+import type { ModelDefinitionConfig } from "openclaw/plugin-sdk/provider-model-shared";
 import { applyAgentDefaultModelPrimary } from "openclaw/plugin-sdk/provider-onboard";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime";
 import { WizardCancelledError, type WizardPrompter } from "openclaw/plugin-sdk/setup";
@@ -23,11 +24,14 @@ import {
   buildOllamaBaseUrlSsrFPolicy,
   buildOllamaProvider,
   buildOllamaModelDefinition,
+  capLocalOllamaModelContext,
   capLocalOllamaProviderContext,
   enrichOllamaModelsWithContext,
   fetchOllamaModels,
   isOllamaCloudModel,
   isOllamaEmbeddingOnlyModel,
+  isOllamaRemoteModel,
+  mergeOllamaModelShowInfo,
   queryOllamaModelShowInfo,
   resolveOllamaApiBase,
   type OllamaModelWithContext,
@@ -135,6 +139,64 @@ export async function checkOllamaCloudAuth(
 function configuredOllamaProvider(config: OpenClawConfig) {
   const providers = config.models?.providers;
   return providers?.ollama ?? findNormalizedProviderValue(providers, "ollama");
+}
+
+type SetupModel = Pick<ModelDefinitionConfig, "id" | "name"> & Partial<ModelDefinitionConfig>;
+
+function acceptsOllamaDiscovery(row: SetupModel, baseUrl: string): boolean {
+  return (
+    (!row.api || row.api === "ollama") &&
+    (!row.baseUrl || resolveOllamaApiBase(row.baseUrl) === resolveOllamaApiBase(baseUrl))
+  );
+}
+
+/** A suggestion is just a name. Only the selected route's metadata can fill its source row. */
+function fillOllamaSetupModel(
+  row: SetupModel,
+  baseUrl: string,
+  discovered?: OllamaModelWithContext,
+): SetupModel {
+  const cloud = isOllamaCloudModel(row.id);
+  if ((!discovered && !cloud) || !acceptsOllamaDiscovery(row, baseUrl)) {
+    return row;
+  }
+  const {
+    contextWindow,
+    contextTokens,
+    maxTokens,
+    cost,
+    compat,
+    input,
+    reasoning,
+    thinkingLevelMap,
+  } = capLocalOllamaModelContext(
+    buildOllamaModelDefinition(
+      discovered?.name ?? row.id,
+      row.contextWindow ?? discovered?.contextWindow,
+      discovered?.capabilities,
+      discovered ? { ...discovered, remote: isOllamaRemoteModel(discovered) } : undefined,
+    ),
+    baseUrl,
+  );
+  const knownCapabilities = discovered?.capabilities !== undefined || cloud;
+  return {
+    cost,
+    ...(discovered?.contextWindow !== undefined || cloud
+      ? {
+          contextWindow,
+          ...(contextTokens !== undefined ? { contextTokens } : {}),
+          // Without an advertised output limit, the config owner sizes it to an authored cap.
+          ...(row.contextTokens === undefined || cloud ? { maxTokens } : {}),
+        }
+      : {}),
+    ...(knownCapabilities ? { input } : {}),
+    ...(knownCapabilities || thinkingLevelMap ? { reasoning } : {}),
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    ...row,
+    ...(compat && (knownCapabilities || discovered?.showInspectionFailed)
+      ? { compat: { ...compat, ...row.compat } }
+      : {}),
+  };
 }
 
 function buildSetupOllamaProvider(
@@ -306,23 +368,27 @@ export async function promptAndConfigureOllama(params: {
       ? previous?.models?.map((row) => [getOllamaLatestDedupeKey(row.id), row])
       : [],
   );
-  const names = mergeUniqueModelNames(suggestedModelNames, discoveredModelNames);
-  const provider = buildSetupOllamaProvider(baseUrl, names, discoveredModelsByName);
-  const modelRows = provider.models.map(({ input, ...row }) => {
-    const authored = byId.get(row.id) ?? byAlias.get(getOllamaLatestDedupeKey(row.id));
-    const knownInput =
-      (discoveredModelsByName.get(row.id)?.capabilities || isOllamaCloudModel(row.id)) &&
-      (!authored?.baseUrl || resolveOllamaApiBase(authored.baseUrl) === baseUrl);
-    if (authored) {
-      return !Object.hasOwn(authored, "input") && knownInput ? { ...authored, input } : authored;
-    }
-    // An uninspected suggestion has no input declaration. The picker can fill it after a pull.
-    return knownInput ? { ...row, input } : row;
-  });
+  const modelRows = mergeUniqueModelNames(suggestedModelNames, discoveredModelNames).flatMap(
+    (id) => {
+      const discovered = discoveredModelsByName.get(id);
+      if (discovered && isOllamaEmbeddingOnlyModel(discovered)) {
+        return [];
+      }
+      const authored = byId.get(id) ?? byAlias.get(getOllamaLatestDedupeKey(id));
+      return [fillOllamaSetupModel(authored ?? { id, name: id }, baseUrl, discovered)];
+    },
+  );
   const config = {
     models: {
       mode: cfg.models?.mode ?? ("merge" as const),
-      providers: { ollama: { ...provider, models: modelRows } },
+      providers: {
+        ollama: {
+          api: "ollama" as const,
+          apiKey: OLLAMA_DEFAULT_API_KEY,
+          baseUrl,
+          models: modelRows,
+        },
+      },
     },
   };
   const defaultRow =
@@ -556,39 +622,27 @@ export async function ensureOllamaModelPulled(
     return;
   }
   const { models } = await fetchOllamaModels(baseUrl);
-  const installed = findAvailableOllamaModelName(
-    modelName,
-    models.map((model) => model.name),
-  );
+  const modelKey = getOllamaLatestDedupeKey(modelName);
+  const installed = models.find((entry) => getOllamaLatestDedupeKey(entry.name) === modelKey);
   const rows = provider?.models ?? [];
   const row =
     rows.find((entry) => entry.id === modelName) ??
-    rows.find(
-      (entry) => getOllamaLatestDedupeKey(entry.id) === getOllamaLatestDedupeKey(modelName),
-    );
-  const inheritsInput =
-    row &&
-    !Object.hasOwn(row, "input") &&
-    (!row.baseUrl || resolveOllamaApiBase(row.baseUrl) === resolveOllamaApiBase(baseUrl));
-  if (installed && !inheritsInput) {
+    rows.find((entry) => getOllamaLatestDedupeKey(entry.id) === modelKey);
+  if (installed && (!row || !acceptsOllamaDiscovery(row, baseUrl))) {
     return;
   }
   if (!installed && !(await pullOllamaModel(baseUrl, modelName, params.prompter))) {
     throw new WizardCancelledError("Failed to download selected Ollama model");
   }
   const model = installed
-    ? { name: installed, ...(await queryOllamaModelShowInfo(baseUrl, installed)) }
+    ? mergeOllamaModelShowInfo(installed, await queryOllamaModelShowInfo(baseUrl, installed.name))
     : await inspectPulledOllamaModel(baseUrl, modelName);
   if (isOllamaEmbeddingOnlyModel(model)) {
     throw new WizardCancelledError(
       `Ollama model ${modelName} only supports embeddings. Choose a chat model instead.`,
     );
   }
-  if (inheritsInput && model.capabilities) {
-    row.input = buildOllamaModelDefinition(
-      modelName,
-      model.contextWindow,
-      model.capabilities,
-    ).input;
+  if (row) {
+    Object.assign(row, fillOllamaSetupModel(row, baseUrl, model));
   }
 }
