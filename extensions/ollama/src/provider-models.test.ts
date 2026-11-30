@@ -259,7 +259,7 @@ describe("ollama provider models", () => {
     });
   });
 
-  it("preserves remote-model-only list capabilities after a live inspection failure", async () => {
+  it("uses reported, not catalog, tool support after a live inspection failure", async () => {
     const listed = {
       name: "remote-chat:latest",
       remote_model: "upstream-chat:latest",
@@ -272,7 +272,7 @@ describe("ollama provider models", () => {
       (request, response) => {
         response.setHeader("Content-Type", "application/json");
         if (request.url === "/api/tags") {
-          response.end(JSON.stringify({ models: [listed] }));
+          response.end(JSON.stringify({ models: [listed, { name: "kimi-k3:cloud" }] }));
           return;
         }
         if (request.url === "/api/show") {
@@ -284,12 +284,16 @@ describe("ollama provider models", () => {
         response.end(JSON.stringify({ error: "not found" }));
       },
       async (baseUrl) => {
-        expect((await discoverModel(baseUrl)).model).toMatchObject({
-          id: listed.name,
-          contextWindow: 32_768,
-          compat: { supportsTools: true },
-          reasoning: false,
-        });
+        const { models } = await buildOllamaProvider(baseUrl);
+        expect(models).toMatchObject([
+          {
+            id: listed.name,
+            contextWindow: 32_768,
+            compat: { supportsTools: true },
+            reasoning: false,
+          },
+          { id: "kimi-k3:cloud", input: ["text", "image"], compat: { supportsTools: false } },
+        ]);
       },
     );
   });

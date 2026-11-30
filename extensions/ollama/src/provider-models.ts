@@ -461,8 +461,7 @@ export function buildOllamaModelDefinition(
     ...(opts?.parameterCount !== undefined ? { parameterCount: opts.parameterCount } : {}),
     ...(opts?.thinkingLevelMap ? { thinkingLevelMap: opts.thinkingLevelMap } : {}),
     compat: {
-      supportsTools:
-        effectiveCapabilities?.includes("tools") ?? opts?.showInspectionFailed !== true,
+      supportsTools: capabilities?.includes("tools") ?? opts?.showInspectionFailed !== true,
       supportsUsageInStreaming: true,
       supportsJsonSchemaResponseFormat: !isOllamaCloudModel(modelId),
     },

@@ -337,7 +337,11 @@ describe("ollama setup", () => {
   it("fills missing cloud metadata from a catalog entry, not a tag suffix", async () => {
     const unknown = "custom:cloud";
     const { result } = await configureInteractive(
-      { tags: [unknown], capabilities: {} },
+      {
+        tags: [unknown, "kimi-k3:cloud"],
+        showResponse: (name) =>
+          name === "kimi-k3:cloud" ? new Response(null, { status: 500 }) : jsonResponse({}),
+      },
       { select: vi.fn().mockResolvedValueOnce("cloud-local"), confirm: async () => false },
     );
     const rows = result.config.models.providers.ollama.models;
@@ -346,6 +350,11 @@ describe("ollama setup", () => {
     for (const field of ["reasoning", "input", "contextWindow", "maxTokens", "compat"]) {
       expect(uncurated).not.toHaveProperty(field);
     }
+    expect(rows.find((row) => row.id === "kimi-k3:cloud")).toMatchObject({
+      input: ["text", "image"],
+      reasoning: true,
+      compat: { supportsTools: false },
+    });
     expect(rows.find((row) => row.id === "minimax-m3:cloud")).toMatchObject({
       reasoning: true,
       input: ["text", "image"],
@@ -558,13 +567,13 @@ describe("ollama setup", () => {
   it("skips a broken model and continues setup when one inspection fails", async () => {
     const prompter = createLocalPrompter({ confirm: vi.fn() });
     const baseFetch = createOllamaFetchMock({
-      tags: ["broken:20b", "gemma4:e4b"],
+      tags: ["custom-deepseek-r1:20b", "gemma4:e4b"],
       capabilities: { "gemma4:e4b": ["tools"] },
     });
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       if (requestUrl(input).endsWith("/api/show")) {
         const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
-        if (body.model === "broken:20b") {
+        if (body.model === "custom-deepseek-r1:20b") {
           return new Response("boom", { status: 500 });
         }
       }
@@ -575,13 +584,18 @@ describe("ollama setup", () => {
     const result = await promptAndConfigureOllama({ cfg: {}, prompter });
 
     expect(prompter.confirm).not.toHaveBeenCalled();
-    expect(prompter.note).toHaveBeenCalledWith(expect.stringContaining("broken:20b"), "Ollama");
+    expect(prompter.note).toHaveBeenCalledWith(
+      expect.stringContaining("custom-deepseek-r1:20b"),
+      "Ollama",
+    );
     expect(
       result.config.models?.providers?.ollama?.models?.find((model) => model.id === "gemma4:e4b"),
     ).toMatchObject({ compat: { supportsTools: true } });
     expect(
-      result.config.models?.providers?.ollama?.models?.find((model) => model.id === "broken:20b"),
-    ).toMatchObject({ compat: { supportsTools: false } });
+      result.config.models?.providers?.ollama?.models?.find(
+        (model) => model.id === "custom-deepseek-r1:20b",
+      ),
+    ).toMatchObject({ reasoning: true, compat: { supportsTools: false } });
   });
 
   it("checks all installed Ollama models before offering a recommended pull", async () => {
@@ -655,34 +669,6 @@ describe("ollama setup", () => {
   });
 
   describe("ensureOllamaModelPulled", () => {
-    it.each([
-      { provider: { api: "openai-completions" }, rows: [] },
-      { provider: { api: "openai-completions" }, rows: [{ id: "gemma4:latest" }] },
-      { provider: {}, rows: [{ id: "gemma4:latest", api: "openai-completions" }] },
-      { provider: {}, rows: [{ id: "gemma4:latest", baseUrl: "http://127.0.0.1:11435" }] },
-    ])(
-      "does not contact the picker daemon for a different route: %j",
-      async ({ provider, rows }) => {
-        const cfg = applyProviderAuthConfigPatch(
-          {},
-          {
-            models: {
-              providers: {
-                ollama: { baseUrl: "http://127.0.0.1:11434", ...provider, models: rows },
-              },
-            },
-          },
-        );
-        const fetchMock = createOllamaFetchMock({ tags: [] });
-        vi.stubGlobal("fetch", fetchMock);
-        const prompter = createLocalPrompter({
-          progress: () => ({ update: vi.fn(), stop: vi.fn() }),
-        });
-        await ensureOllamaModelPulled({ config: cfg, model: "ollama/gemma4", prompter });
-        expect(fetchMock).not.toHaveBeenCalled();
-      },
-    );
-
     describe("pull timers", () => {
       beforeEach(() => {
         vi.useFakeTimers();

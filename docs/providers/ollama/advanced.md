@@ -56,6 +56,8 @@ Other balance failures include guidance for checking the server or its access pe
     }
     ```
 
+    If the same daemon serves `/v1` and the native Ollama API, the model picker can download a missing model before chat. It does not copy native capability settings onto the OpenAI-compatible route. A completions-only proxy does not need to expose a pull endpoint.
+
     This mode may not support streaming and tool calling simultaneously; you
     may need `params: { streaming: false }` on the model in
     `models.providers.ollama.models`. You can also set it under

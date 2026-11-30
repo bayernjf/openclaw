@@ -141,15 +141,19 @@ function configuredOllamaProvider(config: OpenClawConfig) {
 
 type SetupModel = Pick<ModelDefinitionConfig, "id" | "name"> & Partial<ModelDefinitionConfig>;
 
-function acceptsOllamaDiscovery(
+function resolveOllamaSetupRoute(
   row: SetupModel | undefined,
   baseUrl: string,
   providerApi: SetupModel["api"] = "ollama",
-): boolean {
-  return (
-    (row?.api ?? providerApi) === "ollama" &&
-    (!row?.baseUrl || resolveOllamaApiBase(row.baseUrl) === resolveOllamaApiBase(baseUrl))
-  );
+) {
+  const routeUrl = row?.baseUrl ?? baseUrl;
+  if (resolveOllamaApiBase(routeUrl) !== resolveOllamaApiBase(baseUrl)) {
+    return undefined;
+  }
+  const api = row?.api ?? providerApi;
+  return api === "ollama" || (api === "openai-completions" && /\/v1\/*$/i.test(routeUrl))
+    ? api
+    : undefined;
 }
 
 /** A suggestion is just a name. Only the selected route's metadata can fill its source row. */
@@ -186,7 +190,7 @@ function fillOllamaSetupModel(
         }
       : {}),
     ...(knownCapabilities ? { input } : {}),
-    ...(knownCapabilities || thinkingLevelMap ? { reasoning } : {}),
+    ...(knownCapabilities || thinkingLevelMap || reasoning ? { reasoning } : {}),
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     ...row,
     cost: { ...cost, ...row.cost },
@@ -361,7 +365,7 @@ export async function promptAndConfigureOllama(params: {
       }
       const row = byId.get(id) ?? byAlias.get(getOllamaLatestDedupeKey(id)) ?? { id, name: id };
       return [
-        acceptsOllamaDiscovery(row, baseUrl)
+        resolveOllamaSetupRoute(row, baseUrl) === "ollama"
           ? fillOllamaSetupModel(row, baseUrl, discovered, previous?.maxTokens)
           : row,
       ];
@@ -616,16 +620,29 @@ export async function ensureOllamaModelPulled(
   const row =
     rows.find((entry) => entry.id === modelName) ??
     rows.find((entry) => getOllamaLatestDedupeKey(entry.id) === modelKey);
-  if (!acceptsOllamaDiscovery(row, baseUrl, provider?.api)) {
+  const route = resolveOllamaSetupRoute(row, baseUrl, provider?.api);
+  if (!route) {
     return;
   }
-  const { models } = await fetchOllamaModels(baseUrl);
-  const installed = models.find((entry) => getOllamaLatestDedupeKey(entry.name) === modelKey);
-  if (installed && !row) {
+  // A completions-only proxy may not expose Ollama's management API. Only pull after a valid inventory.
+  const inventory =
+    route === "openai-completions"
+      ? await fetchOllamaModels(baseUrl, { discoveryMode: "strict" }).catch(() => undefined)
+      : await fetchOllamaModels(baseUrl);
+  if (!inventory) {
+    return;
+  }
+  const installed = inventory.models.find(
+    (entry) => getOllamaLatestDedupeKey(entry.name) === modelKey,
+  );
+  if (installed && (!row || route === "openai-completions")) {
     return;
   }
   if (!installed && !(await pullOllamaModel(baseUrl, modelName, params.prompter))) {
     throw new WizardCancelledError("Failed to download selected Ollama model");
+  }
+  if (route === "openai-completions") {
+    return;
   }
   const model = installed
     ? mergeOllamaModelShowInfo(installed, await queryOllamaModelShowInfo(baseUrl, installed.name))
