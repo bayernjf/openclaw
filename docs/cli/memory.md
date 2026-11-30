@@ -597,7 +597,12 @@ openclaw memory session-backfill --agent <id> --rollback [--json]
 The command reads the selected agent's session store, including
 retained SQLite transcript identities from session rotation. It uses the same
 tracked message hashes and per-run caps as live session ingestion, so repeated
-`--apply` runs skip already ingested messages. Owner and agent lines from the
+`--apply` runs skip already ingested messages. When a restored SQLite transcript
+and a retained deletion or reset archive contain the same entry, backfill stages
+it once, even after the entry leaves the recent-message cache. Separate entries
+with the same text and timestamp remain separate in the daily corpus. Correcting
+an entry's text stages the corrected version once; it does not erase the earlier
+corpus line. Owner and agent lines from the
 session store are eligible; tool output, web or non-owner input, and turns
 without trustworthy owner provenance are excluded. Foreign archive files have
 no authenticated owner-provenance contract, so their embedded ownership fields

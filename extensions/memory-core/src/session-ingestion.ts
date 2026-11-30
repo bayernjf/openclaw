@@ -72,24 +72,30 @@ export type SessionIngestionSource = {
   sessionPath: string;
   stateKey: string;
   scope: string;
-  legacyScope?: string;
+  releaseScope?: string;
   buildOptions: BuildSessionEntryOptions;
   sessionOrigin?: SessionEntryOrigin;
 };
 
 export type SessionIngestionCandidate = SessionIngestionMessage & {
   contentIndex: number;
+  releaseHash?: string;
   hash: string;
   lineNumber: number;
   scope: string;
   stateKey: string;
 };
 
+export type TrackedSessionOffset = { contentIndex: number; releaseHash?: string };
+export type RecoveredSessionEntry = { contentIndex: number; backfillOwned: boolean };
+
 type SessionIngestionScan = {
   status: "absent" | "excluded" | "unavailable" | "unchanged" | "scanned";
   candidates: SessionIngestionCandidate[];
   fileState?: SessionIngestionFileState;
   progressBlockIndex?: number;
+  trackedOffsets?: Map<string, TrackedSessionOffset>;
+  legacyEntries?: Map<string, RecoveredSessionEntry>;
   scannedEndIndex: number;
 };
 
@@ -145,10 +151,12 @@ export function sessionIngestionSourceFromCorpus(
   ) {
     return null;
   }
-  const scope =
-    entry.transcriptSource === "sqlite"
-      ? `${entry.agentId}:${sessionPath}`
-      : buildSessionScope(entry.agentId, entry.sessionId);
+  const canonical =
+    entry.transcriptSource === "sqlite" || entry.artifactKind === "archive-artifact";
+  const legacyScope = buildSessionScope(entry.agentId, entry.sessionId);
+  const scope = canonical
+    ? buildSessionScope(entry.agentId, path.posix.join("sessions", entry.agentId, entry.sessionId))
+    : legacyScope;
   return {
     agentId: entry.agentId,
     absolutePath: entry.sessionFile,
@@ -162,11 +170,7 @@ export function sessionIngestionSourceFromCorpus(
       sessionId: entry.sessionId,
       ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
     },
-    ...(entry.transcriptSource === "sqlite"
-      ? {
-          legacyScope: buildSessionScope(entry.agentId, entry.sessionId),
-        }
-      : {}),
+    ...(entry.artifactKind === "archive-artifact" ? { releaseScope: legacyScope } : {}),
     buildOptions: {
       sessionKind: "interactive",
       ...(entry.transcriptSource === "sqlite"
@@ -331,6 +335,10 @@ export async function scanSessionIngestionSource(params: {
   timezone?: string;
   maxCandidates?: number;
   verifyContent?: boolean;
+  releaseAliases?: boolean;
+  readBackfillPositions?: () => Promise<
+    ReadonlyMap<string, readonly { stateKey: string; contentIndex: number }[]>
+  >;
   acceptProvenance?: (provenance: SessionIngestionMessage["provenance"]) => boolean;
   classifyDay: (day: string) => DayDisposition;
 }): Promise<SessionIngestionScan> {
@@ -385,21 +393,26 @@ export async function scanSessionIngestionSource(params: {
   if (summary.generatedByDreamingNarrative || summary.generatedByCronRun) {
     return emptyScan("excluded", terminalState);
   }
-  if (
-    params.previous?.mtimeMs === fileFingerprint.mtimeMs &&
-    params.previous.size === fileFingerprint.size &&
-    params.previous.contentHash === terminalState.contentHash &&
-    params.previous.lineCount === summary.lineCount &&
-    params.previous.lastContentLine >= summary.lineCount
-  ) {
-    return emptyScan("unchanged", params.previous);
-  }
   // Reuse the full hash for unchanged capped scans; only appends need a prefix hash.
+  const prefixHash = previous?.lineCount === summary.lineCount ? summary.hash : summary.prefixHash;
+  const sameSnapshot =
+    previous !== undefined &&
+    previous.lineCount === summary.lineCount &&
+    previous.contentHash === summary.hash &&
+    previous.mtimeMs === fileFingerprint.mtimeMs &&
+    previous.size === fileFingerprint.size;
+  // The release export hash does not cover entry IDs. A changed SQLite revision
+  // with the same visible lines can be a replacement database, not the old source.
   const previousSnapshotMatches =
     previous !== undefined &&
-    ((previous.lineCount === summary.lineCount &&
-      previous.contentHash === terminalState.contentHash) ||
-      (previous.lineCount < summary.lineCount && summary.prefixHash === previous.contentHash));
+    prefixHash === previous.contentHash &&
+    (previous.lineCount < summary.lineCount ||
+      (previous.lineCount === summary.lineCount &&
+        (!params.source.buildOptions.sessionId || sameSnapshot)));
+  const legacyEntries = sameSnapshot ? first.legacyEntries : undefined;
+  if (sameSnapshot && previous.lastContentLine >= summary.lineCount && !legacyEntries?.size) {
+    return emptyScan("unchanged", previous);
+  }
   let scan = first;
   if (
     !previousSnapshotMatches &&
@@ -421,6 +434,8 @@ export async function scanSessionIngestionSource(params: {
     ...(scan.progressBlockIndex !== undefined
       ? { progressBlockIndex: scan.progressBlockIndex }
       : {}),
+    trackedOffsets: scan.trackedOffsets,
+    legacyEntries,
     scannedEndIndex: scan.scannedEndIndex,
   };
 }
@@ -431,35 +446,43 @@ async function scanSessionEntryLines(
   startIndex: number,
   previous?: SessionIngestionFileState,
 ) {
-  const start = (): {
-    seen: Set<string>;
-    legacySeen?: Set<string>;
-    candidates: SessionIngestionCandidate[];
-    progressBlockIndex?: number;
-    scannedEndIndex: number;
-  } => ({
-    seen: new Set(params.seenMessages[params.source.scope] ?? []),
-    legacySeen: params.source.legacyScope
-      ? new Set(params.seenMessages[params.source.legacyScope] ?? [])
-      : undefined,
-    candidates: [],
+  const storedHashes = new Set(params.seenMessages[params.source.scope] ?? []);
+  const releasedScope = params.source.releaseScope ?? params.source.scope;
+  const releasedHashes =
+    releasedScope === params.source.scope
+      ? storedHashes
+      : new Set(params.seenMessages[releasedScope] ?? []);
+  const start = () => ({
+    seen: new Set<string>(),
+    legacyEntries: new Map<string, RecoveredSessionEntry>(),
+    liveMatches: new Map<string, string | null>(),
+    lastSourceLine: -1,
+    part: 0,
+    candidates: new Array<SessionIngestionCandidate>(),
+    trackedOffsets: new Map<string, TrackedSessionOffset>(),
+    progressBlockIndex: undefined as number | undefined,
     scannedEndIndex: startIndex,
   });
   let state = start();
+  const pageMatches: Array<{ hash: string; oldHash: string; index: number }> = [];
   const scanLine = (index: number, page: SessionEntryPage, offset: number) => {
-    if (index < startIndex) {
+    const lineNumber = page.lineMap[offset] ?? index + 1;
+    state.part = state.lastSourceLine === lineNumber ? state.part + 1 : 0;
+    state.lastSourceLine = lineNumber;
+    const checkLegacy = params.readBackfillPositions && previous && index < previous.lineCount;
+    if (index < startIndex && !checkLegacy) {
       return;
     }
     if (params.maxCandidates !== undefined && state.candidates.length >= params.maxCandidates) {
       return;
     }
     // Lines arrive in order; candidates stop at the first line after the cap.
-    state.scannedEndIndex = index + 1;
-    const snippet = normalizeSessionCorpusSnippet(page.lines[offset] ?? "");
+    state.scannedEndIndex = Math.max(state.scannedEndIndex, index + 1);
+    const line = page.lines[offset] ?? "";
+    const snippet = normalizeSessionCorpusSnippet(line);
     if (snippet.length < SESSION_INGESTION_MIN_SNIPPET_CHARS) {
       return;
     }
-    const lineNumber = page.lineMap[offset] ?? index + 1;
     const timestampMs = page.messageTimestampsMs[offset] ?? 0;
     const parsedProvenance = page.lineProvenance[offset]!;
     // Foreign JSONL is caller-controlled; only canonical stores authenticate provenance.
@@ -467,6 +490,25 @@ async function scanSessionEntryLines(
       ? { ...parsedProvenance, originClass: "untrusted" as const }
       : parsedProvenance;
     if (params.acceptProvenance && !params.acceptProvenance(provenance)) {
+      return;
+    }
+    const entryId = page.entryIds?.[offset];
+    const hash = hashSessionMessageId(
+      JSON.stringify(
+        entryId
+          ? [params.source.scope, entryId, state.part, line]
+          : [params.source.stateKey, lineNumber, state.part, line],
+      ),
+    );
+    const basis = timestampMs > 0 ? `ts:${Math.floor(timestampMs)}` : `line:${lineNumber}`;
+    const releaseHash =
+      params.releaseAliases || checkLegacy
+        ? hashSessionMessageId(`${releasedScope}\n${basis}\n${snippet}`)
+        : undefined;
+    if (checkLegacy && releaseHash) {
+      pageMatches.push({ hash, oldHash: releaseHash, index });
+    }
+    if (index < startIndex) {
       return;
     }
     // Rendered provenance already falls back to the export's activity time.
@@ -478,16 +520,18 @@ async function scanSessionEntryLines(
       }
       return;
     }
-    const basis = timestampMs > 0 ? `ts:${Math.floor(timestampMs)}` : `line:${lineNumber}`;
-    const hash = hashSessionMessageId(`${params.source.scope}\n${basis}\n${snippet}`);
-    const legacyHash = params.source.legacyScope
-      ? hashSessionMessageId(`${params.source.legacyScope}\n${basis}\n${snippet}`)
-      : undefined;
-    if (state.seen.has(hash) || (legacyHash && state.legacySeen?.has(legacyHash))) {
+    if (storedHashes.has(hash)) {
+      if (!state.trackedOffsets.has(hash)) {
+        state.trackedOffsets.set(hash, { contentIndex: index, releaseHash });
+      }
+      return;
+    }
+    if (state.seen.has(hash)) {
       return;
     }
     state.candidates.push({
       contentIndex: index,
+      ...(releaseHash ? { releaseHash } : {}),
       day,
       hash,
       lineNumber,
@@ -503,17 +547,53 @@ async function scanSessionEntryLines(
     });
     state.seen.add(hash);
   };
-  const summary = await streamSessionEntry(params.source.absolutePath, params.source.buildOptions, {
-    ...(previous ? { prefixLineCount: previous.lineCount } : {}),
-    onPage(page) {
-      for (let offset = 0; offset < page.lines.length; offset++) {
-        scanLine(page.startLine + offset, page, offset);
-      }
+  const summary = await streamSessionEntry(
+    params.source.absolutePath,
+    { ...params.source.buildOptions, includeEntryIds: true },
+    {
+      ...(previous ? { prefixLineCount: previous.lineCount } : {}),
+      async onPage(page) {
+        pageMatches.length = 0;
+        for (let offset = 0; offset < page.lines.length; offset++) {
+          scanLine(page.startLine + offset, page, offset);
+        }
+        if (pageMatches.length && params.readBackfillPositions) {
+          const positions = await params.readBackfillPositions();
+          for (const { hash, oldHash, index } of pageMatches) {
+            const journal = positions.get(oldHash);
+            if (
+              journal?.some(
+                (receipt) =>
+                  receipt.stateKey === params.source.stateKey && receipt.contentIndex === index,
+              )
+            ) {
+              state.legacyEntries.set(hash, { contentIndex: index, backfillOwned: true });
+            } else if (
+              !journal &&
+              params.source.buildOptions.sessionId &&
+              releasedHashes.has(oldHash)
+            ) {
+              // A live-only receipt has no exact offset. Use its verified prefix only if
+              // this source has a single possible position, never an arriving sibling.
+              const prior = state.liveMatches.get(oldHash);
+              if (prior) {
+                state.legacyEntries.delete(prior);
+              }
+              if (prior === undefined && index < startIndex) {
+                state.legacyEntries.set(hash, { contentIndex: index, backfillOwned: false });
+                state.liveMatches.set(oldHash, hash);
+              } else {
+                state.liveMatches.set(oldHash, null);
+              }
+            }
+          }
+        }
+      },
+      onReset() {
+        state = start();
+      },
     },
-    onReset() {
-      state = start();
-    },
-  });
+  );
   if (!summary) {
     return null;
   }

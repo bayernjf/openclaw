@@ -1,14 +1,24 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
-import { streamSessionEntry } from "openclaw/plugin-sdk/memory-core-host-engine-sessions";
+import {
+  buildSessionEntry,
+  streamSessionEntry,
+} from "openclaw/plugin-sdk/memory-core-host-engine-sessions";
 import { resolveSessionTranscriptsDirForAgent } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
+import { resolveMemoryLightDreamingConfig } from "openclaw/plugin-sdk/memory-core-host-status";
 import {
   captureRuntimeConfigAsyncReader,
   clearConfigCache,
   clearRuntimeConfigSnapshot,
 } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { normalizeSessionDeliveryState } from "openclaw/plugin-sdk/session-store-runtime";
+import {
+  readSessionTranscriptEvents,
+  readVisibleSessionTranscriptMessageEntries,
+} from "openclaw/plugin-sdk/session-transcript-runtime";
+import { resolveOpenClawAgentSqlitePath } from "openclaw/plugin-sdk/sqlite-runtime";
 import {
   closeOpenClawAgentDatabasesAsync,
   closeOpenClawAgentDatabasesForTest,
@@ -17,9 +27,11 @@ import { awaitGateBeforeSettlement } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { writeBackfillDiaryEntries } from "./dreaming-dreams-file.js";
 import { writeSessionIngestionState } from "./dreaming-ingestion-state.js";
+import { ingestDreamingPhaseSignals } from "./dreaming-phases.js";
 import {
   clearMemoryCoreWorkspaceNamespace,
   SESSION_BACKFILL_REWIND_NAMESPACE,
+  writeMemoryCoreWorkspaceEntry,
 } from "./dreaming-state.js";
 import { failMemoryEntryOriginWrites } from "./memory-entry-origins-fault.test-support.js";
 import { listMemoryEntryOrigins } from "./memory-entry-origins.js";
@@ -80,6 +92,68 @@ async function createIsolatedWorkspace(prefix: string): Promise<string> {
   return workspaceDir;
 }
 
+function deletedArchivePath(sessionId: string) {
+  return path.join(
+    resolveSessionTranscriptsDirForAgent("main"),
+    `${sessionId}.jsonl.deleted.2026-02-01T12-00-00.000Z`,
+  );
+}
+
+async function corpusLines(workspaceDir: string) {
+  const corpus = await fs.readFile(
+    path.join(workspaceDir, "memory/.dreams/session-corpus/2026-02-01.txt"),
+    "utf8",
+  );
+  return corpus.trimEnd().split("\n");
+}
+
+function releasedMessageHash(scope: string, timestamp: string, snippet: string) {
+  return createHash("sha1")
+    .update(`${scope}\nts:${Date.parse(timestamp)}\n${snippet}`)
+    .digest("hex");
+}
+
+// Model a completed 2026.11.12 SQLite apply without running the candidate's ingestion first.
+async function seedReleasedBackfill(workspaceDir: string, turn: ReturnType<typeof ownerMessage>) {
+  const session = await seedCanonicalTranscript("s", [turn]);
+  const entry = await buildSessionEntry(session.sessionKey, {
+    ...session,
+    sessionKind: "interactive",
+  });
+  if (!entry || entry.lineMap.length !== 1) {
+    throw new Error("Expected one canonical message in the released snapshot");
+  }
+  const scope = "main:sessions/main/s";
+  const snippet = `User: ${turn.content}`.replace(/\s+/gu, " ").trim().slice(0, 280);
+  const hash = releasedMessageHash(scope, turn.timestamp, snippet);
+  const checkpoint = {
+    mtimeMs: Math.floor(entry.revisionMs ?? entry.mtimeMs),
+    size: entry.size,
+    contentHash: entry.hash,
+    lineCount: 1,
+    lastContentLine: 1,
+  };
+  expect(checkpoint.contentHash).toMatch(/^[0-9a-f]{64}$/u);
+  await writeSessionIngestionState(workspaceDir, {
+    version: 3,
+    files: { [scope]: checkpoint },
+    seenMessages: { [scope]: [hash] },
+  });
+  const candidates = [{ contentIndex: 0, hash, scope, stateKey: scope }];
+  await writeMemoryCoreWorkspaceEntry({
+    workspaceDir,
+    namespace: SESSION_BACKFILL_REWIND_NAMESPACE,
+    key: createHash("sha256").update(JSON.stringify(candidates)).digest("hex"),
+    value: { version: 1, candidates },
+  });
+  await markSessionBackfillRewindBaseline({ workspaceDir, agentId: "main" });
+  const dir = path.join(workspaceDir, "memory/.dreams/session-corpus");
+  await fs.mkdir(dir, { recursive: true });
+  const original = `[main/sessions/main/s#L${entry.lineMap[0]}] ${snippet}`;
+  await fs.writeFile(path.join(dir, "2026-02-01.txt"), `${original}\n`);
+  return { checkpoint, scope, original, session };
+}
+
 afterEach(() => {
   vi.unstubAllEnvs();
   clearRuntimeConfigSnapshot();
@@ -87,6 +161,218 @@ afterEach(() => {
 });
 
 describe("runSessionBackfill", () => {
+  it("stages one copy of a restored turn without dropping distinct turns", async () => {
+    const workspaceDir = await createIsolatedWorkspace("restored-overlap-");
+    const first = { ...ownerMessage("Keep the voltmeter on the top shelf."), id: "first" };
+    const repeated = { ...ownerMessage(first.content, "2026-02-01T10:01:00.000Z"), id: "repeat" };
+    const prefix = "Shared long message prefix. ".repeat(12);
+    await seedCanonicalTranscript("restored", [first, repeated, ownerMessage(prefix + "live")]);
+    await writeTranscript(deletedArchivePath("restored"), [
+      first,
+      repeated,
+      ownerMessage(prefix + "archived"),
+    ]);
+    await seedCanonicalTranscript("other", [first]);
+
+    const result = await runBackfill(workspaceDir, { apply: true });
+    const lines = await corpusLines(workspaceDir);
+    expect(result.candidateCount).toBe(5);
+    expect(lines).toHaveLength(5);
+    expect(lines.filter((line) => line.endsWith(first.content))).toHaveLength(3);
+    expect((await runBackfill(workspaceDir)).candidateCount).toBe(0);
+    await runBackfill(workspaceDir, { rollback: true });
+    expect((await runBackfill(workspaceDir)).candidateCount).toBe(5);
+  });
+
+  it.each([
+    { name: "identical text and time", content: "Keep both pressure readings.", suffix: "" },
+    {
+      name: "a 280-character rendered prefix",
+      content: "calibrate ".repeat(27) + "dial",
+      suffix: " extended",
+    },
+  ])("keeps a later archive entry with a different ID and $name", async ({ content, suffix }) => {
+    const workspaceDir = await createIsolatedWorkspace("different-entry-");
+    const live = { ...ownerMessage(content), id: "live-entry" };
+    await seedCanonicalTranscript("s", [live]);
+    expect((await runBackfill(workspaceDir, { apply: true })).candidateCount).toBe(1);
+    const [first] = await corpusLines(workspaceDir);
+    expect(first).toEqual(expect.stringContaining(`User: ${content}`));
+
+    await writeTranscript(deletedArchivePath("s"), [
+      { ...live, id: "archived-entry", content: content + suffix },
+    ]);
+    expect.soft((await runBackfill(workspaceDir, { apply: true })).candidateCount).toBe(1);
+    const lines = await corpusLines(workspaceDir);
+    expect(lines).toEqual([first, expect.stringMatching(/s\.jsonl\.deleted\..+#L\d+\] User: /u)]);
+    expect(lines[1]).toContain(`User: ${content.slice(0, 240)}`);
+    expect((await runBackfill(workspaceDir)).candidateCount).toBe(0);
+  });
+
+  it("keeps distinct archive IDs that collide with a released SQLite seen hash", async () => {
+    const workspaceDir = await createIsolatedWorkspace("release-collisions-");
+    const turn = { ...ownerMessage("calibrate  ".repeat(27) + "dial"), id: "released" };
+    const { checkpoint, scope, original } = await seedReleasedBackfill(workspaceDir, turn);
+    const archive = deletedArchivePath("s");
+    await writeTranscript(archive, [
+      { ...turn, id: "same-text-and-time" },
+      turn,
+      { ...turn, id: "same-prefix", content: turn.content + " with the reference gauge" },
+    ]);
+    const apply = () => runBackfill(workspaceDir, { apply: true });
+    expect.soft((await apply()).candidateCount).toBe(2);
+    const source = `main/sessions/main/${path.basename(archive)}`;
+    const expected = [
+      original,
+      expect.stringContaining(`[${source}#L1] User: calibrate `),
+      expect.stringContaining(`[${source}#L3] User: calibrate `),
+    ];
+    expect.soft(await corpusLines(workspaceDir)).toEqual(expected);
+    const state = await dreamingTestState.readSessionIngestionState(workspaceDir);
+    expect.soft(state.files[scope]?.contentHash).toBe(checkpoint.contentHash);
+    expect
+      .soft(state.files[`main:sessions/main/${path.basename(archive)}`]?.contentHash)
+      .toMatch(/^[0-9a-f]{64}$/u);
+    expect((await apply()).candidateCount).toBe(0);
+    expect(await corpusLines(workspaceDir)).toEqual(expected);
+  });
+
+  it("stages a different SQLite generation at a released offset and skips its archive copy", async () => {
+    const workspaceDir = await createIsolatedWorkspace("restored-generation-");
+    const first = { ...ownerMessage("Keep the temperature probe calibrated."), id: "entry-one" };
+    const { session, original, checkpoint } = await seedReleasedBackfill(workspaceDir, first);
+    expect(await readVisibleSessionTranscriptMessageEntries(session)).toMatchObject([
+      { entryId: first.id },
+    ]);
+    const db = resolveOpenClawAgentSqlitePath(session);
+    await closeOpenClawAgentDatabasesAsync(path.dirname(db));
+    await fs.rename(db, path.join(workspaceDir, "old-agent.sqlite"));
+    const restored = { ...first, id: "entry-two" };
+    await seedCanonicalTranscript("s", [restored]);
+    const entry = await buildSessionEntry(session.sessionKey, {
+      ...session,
+      sessionKind: "interactive",
+    });
+    // The release checksum describes rendered content, not the ID at this offset.
+    expect(entry).toMatchObject({ hash: checkpoint.contentHash, size: checkpoint.size });
+    expect(await readVisibleSessionTranscriptMessageEntries(session)).toMatchObject([
+      { entryId: restored.id },
+    ]);
+    await writeTranscript(deletedArchivePath("s"), [restored]);
+    const apply = () => runBackfill(workspaceDir, { apply: true });
+    expect(
+      (await apply()).candidateCount,
+      `released mutation ${checkpoint.mtimeMs}, restored mutation ${entry?.revisionMs}`,
+    ).toBe(1);
+    const lines = await corpusLines(workspaceDir);
+    expect(lines).toEqual([original, expect.stringContaining(`] User: ${first.content}`)]);
+    expect((await apply()).candidateCount).toBe(0);
+    expect(await corpusLines(workspaceDir)).toEqual(lines);
+  });
+
+  it("stages a same-ID archive correction once when its size and mtime stay unchanged", async () => {
+    const workspaceDir = await createIsolatedWorkspace("corrected-archive-");
+    await seedCanonicalTranscript("s", []);
+    const archive = deletedArchivePath("s");
+    const fixedTime = new Date("2026-02-02T12:00:00Z");
+    const apply = () => runBackfill(workspaceDir, { apply: true });
+    const writeCorrection = async (content: string) => {
+      await writeTranscript(archive, [{ ...ownerMessage(content), id: "same-entry" }]);
+      await fs.utimes(archive, fixedTime, fixedTime);
+      return fs.stat(archive);
+    };
+    const before = await writeCorrection("Route the signal to Alpha.");
+    expect((await apply()).candidateCount).toBe(1);
+    const after = await writeCorrection("Route the signal to Bravo.");
+    expect(after).toMatchObject({ size: before.size, mtimeMs: before.mtimeMs });
+    expect((await apply()).candidateCount).toBe(1);
+    expect((await apply()).candidateCount).toBe(0);
+    const origin = `[main/sessions/main/${path.basename(archive)}#L1] User: Route the signal to`;
+    expect(await corpusLines(workspaceDir)).toEqual([`${origin} Alpha.`, `${origin} Bravo.`]);
+  });
+
+  it.each(["current", "released"])(
+    "skips a late copy of a %s backfill but replays it after rollback without SQLite messages",
+    async (format) => {
+      const workspaceDir = await createIsolatedWorkspace("late-copy-");
+      const turn = ownerMessage("Label the spare blue fuse.");
+      const session = await seedCanonicalTranscript("s", []);
+      const db = resolveOpenClawAgentSqlitePath(session);
+      const emptyDb = path.join(workspaceDir, "before-message.sqlite");
+      await closeOpenClawAgentDatabasesAsync(path.dirname(db));
+      await fs.copyFile(db, emptyDb);
+      if (format === "released") {
+        await seedReleasedBackfill(workspaceDir, turn);
+      } else {
+        await seedCanonicalTranscript("s", [turn]);
+        // Start with a clean rollback so legacy recovery cannot reset every checkpoint.
+        await runBackfill(workspaceDir, { rollback: true });
+        expect((await runBackfill(workspaceDir, { apply: true })).candidateCount).toBe(1);
+      }
+      const original = await corpusLines(workspaceDir);
+      expect(original).toEqual([expect.stringContaining(`User: ${turn.content}`)]);
+
+      // Model eviction by the next 4096 hashes; the real backfill journal and source stay intact.
+      const state = await dreamingTestState.readSessionIngestionState(workspaceDir);
+      await writeSessionIngestionState(workspaceDir, {
+        ...state,
+        seenMessages: {
+          "main:sessions/main/s": Array.from({ length: 4096 }, (_, i) =>
+            i.toString(16).padStart(40, "0"),
+          ),
+        },
+      });
+
+      // The archive writer serializes stored events, including the SQLite-assigned message ID.
+      const events = await readSessionTranscriptEvents(session);
+      await fs.writeFile(
+        deletedArchivePath("s"),
+        events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      );
+      expect.soft((await runBackfill(workspaceDir, { apply: true })).candidateCount).toBe(0);
+      expect.soft(await corpusLines(workspaceDir)).toEqual(original);
+      const checkpoint = await dreamingTestState.readSessionIngestionState(workspaceDir);
+      await closeOpenClawAgentDatabasesAsync(path.dirname(db));
+      await fs.rename(emptyDb, db);
+      expect(await readVisibleSessionTranscriptMessageEntries(session)).toEqual([]);
+      expect(await dreamingTestState.readSessionIngestionState(workspaceDir)).toEqual(checkpoint);
+
+      await runBackfill(workspaceDir, { rollback: true });
+      const beforeReplay = await corpusLines(workspaceDir);
+      expect.soft((await runBackfill(workspaceDir, { apply: true })).candidateCount).toBe(1);
+      const replayed = (await corpusLines(workspaceDir)).slice(beforeReplay.length);
+      expect(replayed).toEqual([
+        expect.stringMatching(/s\.jsonl\.deleted\..+#L\d+\] User: Label the spare blue fuse\.$/u),
+      ]);
+      expect((await runBackfill(workspaceDir)).candidateCount).toBe(0);
+    },
+  );
+
+  it("does not rewind a late copy of a message owned by live ingestion", async () => {
+    const workspaceDir = await createIsolatedWorkspace("live-only-copy-");
+    const turn = { ...ownerMessage("Keep live-owned turns out of rollback."), id: "live-owned" };
+    const cfg = { agents: { defaults: { workspace: workspaceDir }, entries: { main: {} } } };
+    await runBackfill(workspaceDir, { rollback: true });
+    await seedCanonicalTranscript("s", [turn]);
+    await ingestDreamingPhaseSignals({
+      cfg,
+      workspaceDir,
+      config: resolveMemoryLightDreamingConfig({ cfg }),
+      nowMs: Date.parse(turn.timestamp),
+      logger: console,
+    });
+    const original = await corpusLines(workspaceDir);
+    expect(original).toEqual([expect.stringContaining(turn.content)]);
+    await writeTranscript(deletedArchivePath("s"), [turn]);
+    expect((await runBackfill(workspaceDir, { apply: true })).candidateCount).toBe(0);
+    const state = await dreamingTestState.readSessionIngestionState(workspaceDir);
+    // Model the bounded live seen cache after this turn ages out. The cursors are still valid.
+    await writeSessionIngestionState(workspaceDir, { ...state, seenMessages: {} });
+    await runBackfill(workspaceDir, { rollback: true });
+    expect((await runBackfill(workspaceDir, { apply: true })).candidateCount).toBe(0);
+    expect(await corpusLines(workspaceDir)).toEqual(original);
+  });
+
   it("keeps REM preview mode mutually exclusive with apply", async () => {
     const workspaceDir = await createIsolatedWorkspace("rem-apply-");
 
@@ -312,6 +598,38 @@ describe("runSessionBackfill", () => {
     expect(february.days.map((day) => day.day)).toEqual(["2026-02-15"]);
   });
 
+  it.each(["sqlite", "archive"])(
+    "keeps a partial %s apply readable by the released binary",
+    async (source) => {
+      const workspaceDir = await createIsolatedWorkspace("release-range-");
+      const turns = [
+        ownerMessage("Leave the January note for later.", "2026-01-15T12:00:00.000Z"),
+        ownerMessage("Stage the February note today."),
+      ];
+      const archive = deletedArchivePath("s");
+      const sqlite = source === "sqlite";
+      if (sqlite) {
+        await seedCanonicalTranscript("s", turns);
+      } else {
+        await seedCanonicalTranscript("s", []);
+        await writeTranscript(archive, turns);
+      }
+      const apply = () => runBackfill(workspaceDir, { apply: true, from: "2026-02-01" });
+      expect((await apply()).candidateCount).toBe(1);
+      const scope = sqlite ? "main:sessions/main/s" : "main:s";
+      const stateKey = sqlite ? scope : `main:sessions/main/${path.basename(archive)}`;
+      const state = await dreamingTestState.readSessionIngestionState(workspaceDir);
+      // Release reads from zero again because January blocked the cursor. Only its own
+      // writer scope and hash can tell it not to append February twice.
+      expect(state.files[stateKey]).toMatchObject({ lineCount: 2, lastContentLine: 0 });
+      expect(state.seenMessages[scope]).toContain(
+        releasedMessageHash(scope, turns[1]!.timestamp, `User: ${turns[1]!.content}`),
+      );
+      expect((await apply()).candidateCount).toBe(0);
+      expect(await corpusLines(workspaceDir)).toEqual([expect.stringContaining(turns[1]!.content)]);
+    },
+  );
+
   it("advances the source cursor beyond the per-file signal cap", async () => {
     const workspaceDir = await createIsolatedWorkspace("cursor-");
     await seedCanonicalTranscript(
@@ -417,6 +735,8 @@ describe("runSessionBackfill", () => {
       if (mode === "failed-apply") {
         await expect(backfill).rejects.toThrow();
         await fs.unlink(corpusParent);
+        // A reserved rewind record without a committed checkpoint did not stage either turn.
+        expect((await runBackfill(workspaceDir)).candidateCount).toBe(2);
       } else {
         await backfill;
       }
