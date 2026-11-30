@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import OpenClawChatUI
 import OpenClawKit
 import SwiftUI
 import Testing
@@ -40,7 +41,7 @@ struct SettingsHubTests {
         """#).profile)
         #expect(named.name == "Avery Quinn")
         #expect(named.detail == "avery@example.test")
-        #expect(named.initials == "AQ")
+        #expect(named.id == "p1")
         let login = try #require(profile(
             #"{"id":"p1","displayName":null,"emails":[],"githubIdentity":{"login":"avery"}}"#).profile)
         #expect(login.name == "avery")
@@ -59,7 +60,9 @@ struct SettingsHubTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         #expect(SettingsAccount.lastShape(gatewayID: "gw-a", defaults: defaults) == nil)
         SettingsAccount.remember(
-            .profile(.init(name: "Avery Quinn", detail: "avery@example.test")), gatewayID: "gw-a", defaults: defaults)
+            .profile(.init(id: "p1", name: "Avery Quinn", detail: "avery@example.test", avatarRevision: nil)),
+            gatewayID: "gw-a",
+            defaults: defaults)
         #expect(SettingsAccount.lastShape(gatewayID: "gw-a", defaults: defaults) == .nameAndDetail)
         // A failed read keeps the last answer; an empty profile stops reserving space.
         SettingsAccount.remember(.unreadable, gatewayID: "gw-a", defaults: defaults)
