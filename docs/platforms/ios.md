@@ -157,7 +157,8 @@ navigation chrome:
 | Usage               | `/usage`                  |
 
 These pages require the same connected `operator.admin` session as Settings.
-Without that access, they show the native Gateway connection guidance. Instances
+If a page cannot open, it keeps its title, explains why the Dashboard is unavailable,
+and offers **Connection settings**. Instances
 opens **Devices**, the Dashboard owner of paired nodes and connected clients.
 
 If the Gateway answers Settings or one of these pages with a plain-text or JSON

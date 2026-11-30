@@ -405,6 +405,7 @@ struct RootTabs: View {
                 path: path,
                 title: self.selectedSidebarDestination.title,
                 headerSidebarAction: self.sidebarHeaderAction,
+                onOpenConnection: { self.selectSettingsRoute(.gateway) },
                 onRouteChange: self.handleSettingsRouteChange,
                 onApprovalNotificationsRoute: self.openNotificationSettings)
                 .id(path)
